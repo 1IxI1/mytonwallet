@@ -56,24 +56,36 @@ export async function prepareReserveKeyRegistration(accountId: string, enclaveTo
   const account = await fetchStoredChainAccount(accountId, 'ton');
   const wallet = account.byChain.ton;
   if (!getCanPublishReserveKeys(account)) throw new Error('This account does not support reserve keys');
+  const { network } = parseAccountId(accountId);
+  const published = account.type === 'bip39' ? await fetchPublishedBodyHashes(network, wallet.address) : undefined;
+
   const words = await getMnemonic(accountId, enclaveToken);
   if (!words) throw new Error('A recovery phrase is required');
   if (isMnemonicPrivateKey(words)) {
     if (account.type === 'bip39') await updateStoredAccount<ApiBip39Account>(accountId, { isPrivateKeyBased: true });
     throw new Error('A recovery phrase is required');
   }
-  const { network } = parseAccountId(accountId);
-  const hashes = await deriveReserveKeyHashes(account.type, words);
-  const binding = buildReserveKeyBinding(network, wallet.address, hashes);
-  rememberPreparedReserveKeyBinding(network, wallet.address, binding);
-  // Only public material leaves the API worker. The wallet signs the self-transfer, not this cell.
-  return {
-    address: wallet.address,
-    boc: binding.toBoc().toString('base64'),
-    bodyHash: binding.hash().toString('base64'),
-    mlHash: hashes.ml.toString('hex'),
-    slhHash: hashes.slh.toString('hex'),
-  };
+
+  // Only an existing BIP-39 record can select the derivation without an account index
+  const index = account.type === 'bip39' ? wallet.derivation!.index : undefined;
+  const indices = published?.size ? [index, undefined] : [index];
+  for (const accountIndex of indices) {
+    const hashes = await deriveReserveKeyHashes(account.type, words, accountIndex);
+    const binding = buildReserveKeyBinding(network, wallet.address, hashes);
+    const bodyHash = binding.hash().toString('base64');
+    if (published?.size && !published.has(bodyHash)) continue;
+
+    rememberPreparedReserveKeyBinding(network, wallet.address, binding);
+    // Only public material leaves the API worker. The wallet signs the self-transfer, not this cell.
+    return {
+      address: wallet.address,
+      boc: binding.toBoc().toString('base64'),
+      bodyHash,
+      mlHash: hashes.ml.toString('hex'),
+      slhHash: hashes.slh.toString('hex'),
+    };
+  }
+  throw new Error('Reserve keys do not match');
 }
 
 /** Tells, without reading a secret, whether the account has a recovery phrase to derive the record from */
@@ -154,11 +166,12 @@ export async function hasReserveKeyRecord(accountId: string) {
  * Only a lookup the user waits on before sending passes `isAwaitedByUser`, as it may probe an open circuit breaker.
  */
 export async function findReserveKeyPublication(accountId: string, bodyHash: string, isAwaitedByUser = false) {
+  if (!bodyHash) return false as const;
   const { network, address, friendlyAddress, messages } = await fetchPublications(accountId, bodyHash, isAwaitedByUser);
 
   // The indexer filter narrows the answer; the record is identified by its own body, whatever hash the indexer gives
   const candidates = messages.filter((msg) => msg.out_msg_tx_hash && !msg.bounced);
-  const publication = candidates.find((msg) => getIsOwnPublication(msg, network, address, bodyHash));
+  const publication = candidates.find((msg) => getPublicationBodyHash(msg, network, address) === bodyHash);
   // A record the indexer names by this hash but whose body does not match it is an unreadable answer, not an absence
   if (!publication && candidates.some((msg) => (
     msg.message_content.hash === bodyHash && !getHasBodyOfHash(msg, bodyHash)
@@ -169,6 +182,28 @@ export async function findReserveKeyPublication(accountId: string, bodyHash: str
   return publication
     ? { address: friendlyAddress, bodyHash, txHash: publication.out_msg_tx_hash! }
     : false as const;
+}
+
+/** Check all records before reading the phrase, without sending an unpublished commitment to the indexer */
+async function fetchPublishedBodyHashes(network: ApiNetwork, wallet: string) {
+  const address = Address.parse(wallet);
+  const hashes = new Set<string>();
+  const demand = createUrgentFetchDemand();
+  const deadline = mergeAbortSignalsWithTimeout(LOOKUP_DEADLINE);
+  try {
+    for (let offset = 0; ; offset += PUBLICATION_PAGE_SIZE) {
+      const messages = await requestPublications(
+        network, address, deadline.signal, { offset }, demand, LOOKUP_RETRY_POLICY,
+      );
+      for (const msg of messages) {
+        const hash = getPublicationBodyHash(msg, network, address);
+        if (hash) hashes.add(hash);
+      }
+      if (messages.length < PUBLICATION_PAGE_SIZE) return hashes;
+    }
+  } finally {
+    deadline.cleanup();
+  }
 }
 
 async function fetchPublications(accountId: string, bodyHash?: string, isAwaitedByUser = false) {
@@ -182,7 +217,8 @@ async function fetchPublications(accountId: string, bodyHash?: string, isAwaited
   // transport no longer ties to the signal
   const deadline = mergeAbortSignalsWithTimeout(isAwaitedByUser ? LOOKUP_DEADLINE : BACKGROUND_LOOKUP_DEADLINE);
   try {
-    const messages = await requestPublications(network, address, deadline.signal, bodyHash, demand, retryPolicy);
+    const filter = bodyHash ? { body_hash: bodyHash } : undefined;
+    const messages = await requestPublications(network, address, deadline.signal, filter, demand, retryPolicy);
 
     return { network, address, friendlyAddress: ton.address, publicKey: ton.publicKey, messages };
   } finally {
@@ -194,7 +230,7 @@ async function requestPublications(
   network: ApiNetwork,
   address: Address,
   signal: AbortSignal,
-  bodyHash?: string,
+  filter?: { body_hash: string } | { offset: number },
   demand?: FetchDemand,
   retryPolicy?: typeof LOOKUP_RETRY_POLICY,
 ) {
@@ -204,7 +240,7 @@ async function requestPublications(
     destination: raw,
     direction: 'out',
     opcode: `0x${RESERVE_KEY_OPCODE.toString(16)}`,
-    ...(bodyHash && { body_hash: bodyHash }),
+    ...filter,
     limit: PUBLICATION_PAGE_SIZE,
     sort: 'desc',
   }, signal, demand, retryPolicy);
@@ -215,12 +251,8 @@ async function requestPublications(
 
 function hasRecordFrom(messages: IndexedMessage[], network: ApiNetwork, address: Address) {
   return messages.some((msg) => {
-    try {
-      const { hash } = msg.message_content;
-      return !!msg.out_msg_tx_hash && !msg.bounced && getIsOwnPublication(msg, network, address, hash);
-    } catch {
-      return false;
-    }
+    const hash = getPublicationBodyHash(msg, network, address);
+    return hash !== undefined && hash === msg.message_content.hash;
   });
 }
 
@@ -259,18 +291,18 @@ function getCanPublishReserveKeys(account: ApiAccountAny): account is ApiAccount
   if (!wallet || (wallet.version && RESERVE_KEY_UNSUPPORTED_VERSIONS.includes(wallet.version))) return false;
   if (account.type === 'ton') return true;
   // A wallet imported from a private key has no derivation, unless migration 21 gave it one before a read marked it
-  return Boolean(wallet.derivation) && !account.isPrivateKeyBased;
+  return typeof wallet.derivation?.index === 'number' && !account.isPrivateKeyBased;
 }
 
-function getIsOwnPublication(msg: IndexedMessage, network: ApiNetwork, address: Address, bodyHash: string) {
+function getPublicationBodyHash(msg: IndexedMessage, network: ApiNetwork, address: Address) {
   try {
-    if (!msg.source || !msg.destination) return false;
-    if (!Address.parse(msg.source).equals(address) || !Address.parse(msg.destination).equals(address)) return false;
+    if (!msg.out_msg_tx_hash || msg.bounced || !msg.source || !msg.destination) return undefined;
+    if (!Address.parse(msg.source).equals(address) || !Address.parse(msg.destination).equals(address)) return undefined;
 
     const body = Cell.fromBase64(msg.message_content.body);
 
-    return body.hash().toString('base64') === bodyHash && isReserveKeyBinding(body, network, address);
+    return isReserveKeyBinding(body, network, address) ? body.hash().toString('base64') : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }

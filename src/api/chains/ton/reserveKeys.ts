@@ -25,7 +25,7 @@ function hashPublicKey(scheme: ReserveSignatureScheme, seed: Buffer) {
   }
 }
 
-export async function deriveReserveKeyHashes(type: ApiAccountWithMnemonic['type'], words: string[]) {
+export async function deriveReserveKeyHashes(type: ApiAccountWithMnemonic['type'], words: string[], index?: number) {
   const { mlDsa44, slhDsaSha2_192s } = await import('@ton/crypto/post-quantum.mjs');
   if (type === 'bip39') {
     const phrase = words.join(' ');
@@ -33,8 +33,8 @@ export async function deriveReserveKeyHashes(type: ApiAccountWithMnemonic['type'
     const root = await mnemonicToSeed(phrase);
     try {
       return {
-        ml: hashPublicKey(mlDsa44, await deriveMlDsa44Seed(root)),
-        slh: hashPublicKey(slhDsaSha2_192s, await deriveSlhDsaSha2_192sSeed(root)),
+        ml: hashPublicKey(mlDsa44, await deriveMlDsa44Seed(root, index)),
+        slh: hashPublicKey(slhDsaSha2_192s, await deriveSlhDsaSha2_192sSeed(root, index)),
       };
     } finally {
       root.fill(0);

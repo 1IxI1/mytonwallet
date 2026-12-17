@@ -5,7 +5,9 @@ import { ApiTransactionDraftError } from '../types';
 
 import { FetchDemand } from '../../util/fetchDemand';
 import chains from '../chains';
+import { TON_BIP39_PATH } from '../chains/ton/derivationConstants';
 import { buildReserveKeyBinding, RESERVE_KEY_OPCODE } from '../chains/ton/reserveKeyBinding';
+import { deriveReserveKeyHashes } from '../chains/ton/reserveKeys';
 import { callToncenterV3, getWalletInfos } from '../chains/ton/toncenter/other';
 import { getWalletBalance } from '../chains/ton/wallet';
 import * as accounts from '../common/accounts';
@@ -16,6 +18,7 @@ import {
   findReserveKeyPublication,
   hasReserveKeyRecord,
   prepareReserveKeyRegistration,
+  previewReserveKeyRegistration,
 } from './reserveKeys';
 
 jest.mock('../common/accounts', () => ({
@@ -35,7 +38,8 @@ const HASHES = { ml: Buffer.alloc(64, 42), slh: Buffer.alloc(64, 43) };
 const BODY = buildReserveKeyBinding('testnet', WALLET, HASHES);
 const BODY_HASH = BODY.hash().toString('base64');
 const ACCOUNT_ID = '0-testnet';
-const DERIVATION = { path: 'm/0', index: 0 };
+const DERIVATION = { path: TON_BIP39_PATH, index: 1 };
+const BIP39_WORDS = [...Array<string>(11).fill('abandon'), 'about'];
 
 function messageContent(cell: Cell) {
   return { hash: cell.hash().toString('base64'), body: cell.toBoc().toString('base64') };
@@ -96,9 +100,52 @@ test('rejects a wallet imported from a private key before reading any secret', a
 });
 
 test('rejects a private key that migration 21 gave a derivation, and marks the account', async () => {
+  jest.mocked(callToncenterV3).mockResolvedValueOnce({ messages: [] });
   jest.mocked(getMnemonic).mockResolvedValue(['11'.repeat(32)]);
   await expect(prepareReserveKeyRegistration(ACCOUNT_ID, 'token')).rejects.toThrow();
   expect(accounts.updateStoredAccount).toHaveBeenCalledWith(ACCOUNT_ID, { isPrivateKeyBased: true });
+});
+
+test.each(['new', 'indexed', 'unindexed'])('prepares the matching BIP-39 record: %s', async (scenario) => {
+  jest.mocked(getMnemonic).mockResolvedValue(BIP39_WORDS);
+  const index = scenario === 'unindexed' ? undefined : DERIVATION.index;
+  const hashes = await deriveReserveKeyHashes('bip39', BIP39_WORDS, index);
+  const content = messageContent(buildReserveKeyBinding('testnet', WALLET, hashes));
+  // A full page of newer records with different commitments must not hide a matching one
+  if (scenario !== 'new') {
+    jest.mocked(callToncenterV3).mockResolvedValueOnce({ messages: Array(32).fill(MESSAGE) });
+  }
+  jest.mocked(callToncenterV3).mockResolvedValueOnce({
+    messages: scenario === 'new' ? [] : [{ ...MESSAGE, message_content: content }],
+  });
+
+  const prepared = await prepareReserveKeyRegistration(ACCOUNT_ID, 'token');
+  expect(jest.mocked(callToncenterV3).mock.calls.map(([, , data]) => data?.offset))
+    .toEqual(scenario === 'new' ? [0] : [0, 32]);
+  expect(prepared).toMatchObject({ bodyHash: content.hash, boc: content.body });
+  expect(previewReserveKeyRegistration('testnet', WALLET, prepared.boc)).toMatchObject({
+    mlHash: prepared.mlHash, slhHash: prepared.slhHash,
+  });
+  expect(getMnemonic).toHaveBeenCalledTimes(1);
+}, 15_000);
+
+test('rejects a BIP-39 publication that matches neither derivation', async () => {
+  jest.mocked(callToncenterV3).mockResolvedValueOnce({ messages: [MESSAGE] });
+  jest.mocked(getMnemonic).mockResolvedValue(BIP39_WORDS);
+  await expect(prepareReserveKeyRegistration(ACCOUNT_ID, 'token')).rejects.toThrow('Reserve keys do not match');
+}, 15_000);
+
+test('bounds the BIP-39 publication lookup before exporting the phrase', async () => {
+  jest.useFakeTimers();
+  try {
+    jest.mocked(callToncenterV3).mockImplementationOnce(() => new Promise(() => undefined));
+    const outcome = expect(prepareReserveKeyRegistration(ACCOUNT_ID, 'token')).rejects.toThrow();
+    await jest.advanceTimersByTimeAsync(10_000);
+    await outcome;
+    expect(getMnemonic).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test('finds the publication of the prepared record without reading any secret', async () => {
