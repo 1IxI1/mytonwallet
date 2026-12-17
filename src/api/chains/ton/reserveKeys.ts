@@ -1,12 +1,10 @@
 import {
-  mnemonicToMlDsa44Seed, mnemonicToSlhDsaSha2_192sSeed, pbkdf2_sha512, sha512_sync,
+  deriveMlDsa44Seed, deriveSlhDsaSha2_192sSeed, mnemonicToMlDsa44Seed, mnemonicToSlhDsaSha2_192sSeed, sha512_sync,
 } from '@ton/crypto';
 import type { ReserveSignatureScheme } from '@ton/crypto/post-quantum.mjs';
 import { mnemonicToSeed, validateMnemonic } from 'bip39';
 
 import type { ApiAccountWithMnemonic } from '../../types';
-
-import { TON_BIP39_PATH } from './derivationConstants';
 
 // The post-quantum backend uses Object.hasOwn, which is missing in Chrome 87–92 workers.
 if (!Object.hasOwn) {
@@ -30,14 +28,11 @@ export async function deriveReserveKeyHashes(type: ApiAccountWithMnemonic['type'
   if (type === 'bip39') {
     const phrase = words.join(' ');
     if (!validateMnemonic(phrase)) throw new Error('Invalid BIP-39 mnemonic');
-    const suffix = index === undefined ? '' : ` ${TON_BIP39_PATH.replace('{index}', String(index))}`;
     const root = await mnemonicToSeed(phrase);
-    const deriveSeed = (scheme: string, length: number) =>
-      pbkdf2_sha512(root, `TON ${scheme} seed${suffix}`, 100_000, length);
     try {
       return {
-        ml: hashPublicKey(mlDsa44, await deriveSeed('ML-DSA-44', 32)),
-        slh: hashPublicKey(slhDsaSha2_192s, await deriveSeed('SLH-DSA-SHA2-192s', 72)),
+        ml: hashPublicKey(mlDsa44, await deriveMlDsa44Seed(root, index)),
+        slh: hashPublicKey(slhDsaSha2_192s, await deriveSlhDsaSha2_192sSeed(root, index)),
       };
     } finally {
       root.fill(0);
