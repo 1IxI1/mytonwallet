@@ -28,8 +28,16 @@ export async function prepareReserveKeyRegistration(accountId: string, enclaveTo
   if (!words || isMnemonicPrivateKey(words)) throw new Error('A recovery phrase is required');
   const { network } = parseAccountId(accountId);
   const { deriveReserveKeyHashes } = await import('../chains/ton/reserveKeys');
-  const hashes = await deriveReserveKeyHashes(account.type, words);
-  const binding = buildReserveKeyBinding(network, wallet.address, hashes);
+  const index = wallet.derivation?.index;
+  const published = account.type === 'bip39' && await findReserveKeyPublication(accountId);
+  if (account.type === 'bip39' && index === undefined && !published) throw new Error('Missing TON account index');
+  let hashes = await deriveReserveKeyHashes(account.type, words, index);
+  let binding = buildReserveKeyBinding(network, wallet.address, hashes);
+  if (published && published.bodyHash !== binding.hash().toString('base64')) {
+    hashes = await deriveReserveKeyHashes('bip39', words);
+    binding = buildReserveKeyBinding(network, wallet.address, hashes);
+    if (published.bodyHash !== binding.hash().toString('base64')) throw new Error('Reserve keys do not match');
+  }
   // Only public material leaves the API worker. The wallet signs the self-transfer, not this cell.
   return {
     address: wallet.address,
