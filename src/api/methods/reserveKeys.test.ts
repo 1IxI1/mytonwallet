@@ -3,7 +3,9 @@ import { Address, beginCell } from '@ton/core';
 
 import type { fetchStoredChainAccount } from '../common/accounts';
 
+import { TON_BIP39_PATH } from '../chains/ton/derivationConstants';
 import { buildReserveKeyBinding, RESERVE_KEY_OPCODE } from '../chains/ton/reserveKeyBinding';
+import { deriveReserveKeyHashes } from '../chains/ton/reserveKeys';
 import { callToncenterV3 } from '../chains/ton/toncenter/other';
 import * as accounts from '../common/accounts';
 import { getMnemonic } from '../common/mnemonic';
@@ -54,6 +56,21 @@ test('rejects a raw private key imported as a bip39 account', async () => {
   jest.mocked(getMnemonic).mockResolvedValue(['11'.repeat(32)]);
   await expect(prepareReserveKeyRegistration(ACCOUNT_ID, 'token')).rejects.toThrow();
 });
+
+test.each(['new', 'indexed', 'legacy'])('prepares the matching BIP-39 registration: %s', async (scenario) => {
+  const words = [...Array<string>(23).fill('abandon'), 'art'];
+  const ton = { address: WALLET, version: 'W5', index: 0, derivation: { path: TON_BIP39_PATH, index: 1 } };
+  jest.mocked(accounts.fetchStoredChainAccount).mockResolvedValue({
+    type: 'bip39', byChain: { ton },
+  } as Awaited<ReturnType<typeof fetchStoredChainAccount>>);
+  jest.mocked(getMnemonic).mockResolvedValue(words);
+  const hashes = await deriveReserveKeyHashes('bip39', words, scenario === 'legacy' ? undefined : 1);
+  const content = messageContent(buildReserveKeyBinding('testnet', WALLET, hashes));
+  const messages = scenario === 'new' ? [] : [{ ...MESSAGE, message_content: content }];
+  jest.mocked(callToncenterV3).mockResolvedValue({ messages });
+
+  expect(await prepareReserveKeyRegistration(ACCOUNT_ID, 'token')).toMatchObject({ bodyHash: content.hash });
+}, 15_000);
 
 test('discovers published commitments without deriving or knowing their keys', async () => {
   jest.mocked(callToncenterV3).mockResolvedValue({ messages: [MESSAGE] });

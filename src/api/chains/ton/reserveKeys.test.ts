@@ -26,13 +26,24 @@ describe('Q-Day reserve key registration', () => {
     expect(buildReserveKeyBinding('testnet', WALLET, hashes).equals(cell)).toBe(false);
   });
 
-  it('derives both BIP-39 keys from the root before the TON account path', async () => {
+  it('reproduces legacy BIP-39 commitments without an account index', async () => {
     const hashes = await deriveReserveKeyHashes('bip39', BIP39_WORDS);
     expect(hashes.ml.toString('hex')).toBe('8652504cb26a8abbbe5ca89416bf5ef74e4d27a9545abb99788ac187ccabb76e'
       + '07107dec6a8dc148a9b16d6b9dc910d3453a37b81c459d5c7e6f349f2aa874a6');
     expect(hashes.slh.toString('hex')).toBe('632939f1841e3403426bbef12a40558c62d1faf5501cced0b6705e72d0a46e11'
       + '34a778f3a57c8b744e22cc8b121be4399cd34fa9a05f978036f1a82ca3061b7a');
   });
+
+  it('matches the indexed BIP-39 vector and separates both commitments by account', async () => {
+    const words = [...Array<string>(11).fill('abandon'), 'about'];
+    const wallet = '0:47caefa86550c7458435fab2a51aaa47cb9c80a9a9cf062ac440d30d3a67c72e';
+    const first = await deriveReserveKeyHashes('bip39', words, 0);
+    const second = await deriveReserveKeyHashes('bip39', words, 1);
+    expect(buildReserveKeyBinding('mainnet', wallet, first).hash().toString('hex'))
+      .toBe('2d56c46b6cb090f8521274bab64442a026749696ae40cc7088b1153f42a8c8be');
+    expect(second.ml).not.toEqual(first.ml);
+    expect(second.slh).not.toEqual(first.slh);
+  }, 15_000);
 
   it.each(['mainnet', 'testnet'] as const)('decodes %s commitments with leading zero bytes', (network) => {
     const hashes = { ml: Buffer.alloc(64), slh: Buffer.alloc(64, 255) };
